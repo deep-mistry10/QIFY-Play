@@ -1,0 +1,250 @@
+package site.qify.video;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.os.Bundle;
+import android.graphics.Color;
+import android.view.View;
+import android.view.Gravity;
+import android.widget.*;
+import android.text.TextUtils;
+import org.mozilla.geckoview.*;
+
+public final class MainActivity extends Activity {
+
+    private static final String HOME =
+        "https://m.youtube.com/";
+
+    private static final String UBLOCK_ID =
+        "uBlock0@raymondhill.net";
+
+    private static final String UBLOCK_URL =
+        "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi";
+
+    private static GeckoRuntime runtime;
+
+    private GeckoSession session;
+    private GeckoView geckoView;
+    private LinearLayout toolbar;
+    private WebExtensionController extensions;
+
+    private boolean canGoBack;
+    private boolean fullscreen;
+    private boolean installing;
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+
+        if (runtime == null) {
+            runtime = GeckoRuntime.create(getApplicationContext());
+        }
+
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setBackgroundColor(Color.parseColor("#131820"));
+
+        toolbar = new LinearLayout(this);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setPadding(12, 4, 12, 4);
+
+        TextView title = new TextView(this);
+        title.setText("QIFY Video");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(19);
+
+        toolbar.addView(title,
+            new LinearLayout.LayoutParams(0, -2, 1));
+
+        addButton("Home", () -> session.loadUri(HOME));
+        addButton("Reload", () -> session.reload());
+        addButton("Blocker", this::installBlocker);
+
+        layout.addView(toolbar);
+
+        geckoView = new GeckoView(this);
+
+        layout.addView(geckoView,
+            new LinearLayout.LayoutParams(-1, 0, 1));
+
+        setContentView(layout);
+
+        session = new GeckoSession();
+
+        session.setNavigationDelegate(
+            new GeckoSession.NavigationDelegate() {
+
+            @Override
+            public GeckoResult<AllowOrDeny> onLoadRequest(
+                GeckoSession s, LoadRequest request) {
+
+                if ("about:blank".equals(request.uri)
+                    || UrlPolicy.allowsPage(request.uri)) {
+                    return GeckoResult.allow();
+                }
+
+                toast("External website blocked");
+                return GeckoResult.deny();
+            }
+
+            @Override
+            public void onCanGoBack(
+                GeckoSession s, boolean value) {
+                canGoBack = value;
+            }
+        });
+
+        session.setContentDelegate(
+            new GeckoSession.ContentDelegate() {
+
+            @Override
+            public void onFullScreen(
+                GeckoSession s, boolean value) {
+
+                fullscreen = value;
+
+                toolbar.setVisibility(
+                    value ? View.GONE : View.VISIBLE
+                );
+
+                getWindow().getDecorView()
+                    .setSystemUiVisibility(
+                        value ? 5894 : 0
+                    );
+            }
+        });
+
+        extensions = runtime.getWebExtensionController();
+
+        extensions.setPromptDelegate(
+            new WebExtensionController.PromptDelegate() {
+
+            @Override
+            public GeckoResult<WebExtension.PermissionPromptResponse>
+                onInstallPromptRequest(
+                    WebExtension extension,
+                    String[] permissions,
+                    String[] origins,
+                    String[] dataCollectionPermissions) {
+
+                GeckoResult<WebExtension.PermissionPromptResponse>
+                    result = new GeckoResult<>();
+
+                if (!UBLOCK_ID.equals(extension.id)) {
+                    result.complete(
+                        new WebExtension.PermissionPromptResponse(
+                            false, false, false
+                        )
+                    );
+                    return result;
+                }
+
+                new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("Install uBlock Origin?")
+                    .setMessage(
+                        "Permissions:\n"
+                        + TextUtils.join(", ", permissions)
+                        + "\n\nWebsite access:\n"
+                        + TextUtils.join(", ", origins)
+                    )
+                    .setPositiveButton("Install", (d, w) ->
+                        result.complete(
+                            new WebExtension.PermissionPromptResponse(
+                                true, false, false
+                            )
+                        )
+                    )
+                    .setNegativeButton("Cancel", (d, w) ->
+                        result.complete(
+                            new WebExtension.PermissionPromptResponse(
+                                false, false, false
+                            )
+                        )
+                    )
+                    .setCancelable(false)
+                    .show();
+
+                return result;
+            }
+        });
+
+        session.open(runtime);
+        geckoView.setSession(session);
+        session.loadUri(HOME);
+    }
+
+    private void installBlocker() {
+        if (installing) return;
+        installing = true;
+
+        extensions.list().<Void>then(list -> {
+
+            for (WebExtension extension : list) {
+                if (UBLOCK_ID.equals(extension.id)) {
+                    installing = false;
+                    toast("uBlock Origin is already installed");
+                    return null;
+                }
+            }
+
+            toast("Downloading uBlock Origin...");
+
+            extensions.install(UBLOCK_URL)
+                .<Void>then(extension -> {
+                    installing = false;
+                    toast("uBlock Origin installed");
+                    session.reload();
+                    return null;
+                }, error -> {
+                    installing = false;
+                    toast("Installation failed: " + error.getMessage());
+                    return null;
+                });
+
+            return null;
+
+        }, error -> {
+            installing = false;
+            toast("Could not check extensions");
+            return null;
+        });
+    }
+
+    private void addButton(String label, Runnable action) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setOnClickListener(v -> action.run());
+        toolbar.addView(button);
+    }
+
+    private void toast(String message) {
+        Toast.makeText(
+            this, message, Toast.LENGTH_LONG
+        ).show();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (fullscreen) {
+            session.exitFullScreen();
+        } else if (canGoBack) {
+            session.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (geckoView != null) {
+            geckoView.releaseSession();
+        }
+
+        if (session != null && session.isOpen()) {
+            session.close();
+        }
+
+        super.onDestroy();
+    }
+}
