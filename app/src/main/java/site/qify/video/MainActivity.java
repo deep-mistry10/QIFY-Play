@@ -43,13 +43,26 @@ public final class MainActivity extends Activity {
     private boolean canGoBack;
     private boolean fullscreen;
     private boolean installing;
-    private boolean firstSetupShown = false;
+
+    // QIFY_EXTENSION_PROGRESS_250
+    private AlertDialog extensionProgress;
+    private TextView extensionProgressText;
+    private String extensionProgressTitle;
+    // QIFY_SETUP_BEFORE_HOME_250
+    private boolean setupPending;
+    private FrameLayout appRoot;
+    private LinearLayout browserLayout;
+    private ScrollView setupView;
+    private Button setupContinue;
     private boolean activityVisible = true;
     private boolean backgroundPlaying = false;
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
+
+        setupPending = !getSharedPreferences("qify_setup", MODE_PRIVATE)
+            .getBoolean("setup_complete_v24", false);
 
         if (runtime == null) {
             runtime = GeckoRuntime.create(getApplicationContext());
@@ -82,7 +95,12 @@ public final class MainActivity extends Activity {
         layout.addView(geckoView,
             new LinearLayout.LayoutParams(-1, 0, 1));
 
-        setContentView(layout);
+        browserLayout = layout;
+        appRoot = new FrameLayout(this);
+        appRoot.setBackgroundColor(Color.parseColor("#131820"));
+        appRoot.addView(browserLayout, new FrameLayout.LayoutParams(-1, -1));
+        browserLayout.setVisibility(setupPending ? View.GONE : View.VISIBLE);
+        setContentView(appRoot);
 
         session = new GeckoSession(
     new GeckoSessionSettings.Builder()
@@ -99,6 +117,10 @@ public final class MainActivity extends Activity {
             @Override
             public GeckoResult<AllowOrDeny> onLoadRequest(
                 GeckoSession s, LoadRequest request) {
+
+                if (setupPending && !"about:blank".equals(request.uri)) {
+                    return GeckoResult.deny();
+                }
 
                 if ("about:blank".equals(request.uri)
                     || UrlPolicy.allowsPage(request.uri)) {
@@ -167,6 +189,9 @@ setRequestedOrientation(
                     return result;
                 }
 
+                // Keep the permission screen above the progress popup.
+                pauseExtensionProgress();
+
                 new AlertDialog.Builder(MainActivity.this)
                     .setTitle(BACKGROUND_FIX_ID.equals(extension.id) ? "Install Background Play Fix?" : ADGUARD_ID.equals(extension.id) ? "Install AdGuard AdBlocker?" : "Install uBlock Origin?")
                     .setMessage(
@@ -175,13 +200,16 @@ setRequestedOrientation(
                         + "\n\nWebsite access:\n"
                         + TextUtils.join(", ", origins)
                     )
-                    .setPositiveButton("Install", (d, w) ->
+                    .setPositiveButton("Install", (d, w) -> {
+                        updateExtensionProgress(
+                            "Installing " + extensionName(extension.id) + "..."
+                        );
                         result.complete(
                             new WebExtension.PermissionPromptResponse(
                                 true, false, false
                             )
-                        )
-                    )
+                        );
+                    })
                     .setNegativeButton("Cancel", (d, w) ->
                         result.complete(
                             new WebExtension.PermissionPromptResponse(
@@ -310,23 +338,113 @@ backgroundPlaying = true;
     }
 );
 
-session.setProgressDelegate(
-    new GeckoSession.ProgressDelegate() {
+        session.open(runtime);
+        geckoView.setSession(session);
 
-        @Override
-        public void onPageStop(
-            GeckoSession s, boolean success
-        ) {
-            if (success && !isFinishing()) {
-                showFirstRunSetup();
-            }
+        if (setupPending) {
+            // Never load YouTube before first-time setup is complete.
+            showFirstRunSetup();
+        } else {
+            session.loadUri(HOME);
         }
     }
-);
 
-session.open(runtime);
-        geckoView.setSession(session);
-        session.loadUri(HOME);
+    private String extensionName(String id) {
+        if (ADGUARD_ID.equals(id)) return "AdGuard";
+        if (UBLOCK_ID.equals(id)) return "uBlock Origin";
+        return "Background Play Fix";
+    }
+
+    private boolean extensionUiAvailable() {
+        return !isFinishing() && !isDestroyed();
+    }
+
+    private int extensionDp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void beginExtensionProgress(String title, String message) {
+        pauseExtensionProgress();
+        extensionProgressTitle = title;
+        updateExtensionProgress(message);
+    }
+
+    private void updateExtensionProgress(String message) {
+        if (!extensionUiAvailable() || extensionProgressTitle == null) return;
+
+        if (extensionProgress != null && extensionProgress.isShowing()) {
+            extensionProgressText.setText(message);
+            return;
+        }
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(extensionDp(24), extensionDp(16),
+            extensionDp(24), extensionDp(24));
+
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminate(true);
+        row.addView(spinner, new LinearLayout.LayoutParams(
+            extensionDp(40), extensionDp(40)));
+
+        extensionProgressText = new TextView(this);
+        extensionProgressText.setTextSize(16);
+        extensionProgressText.setText(message);
+        LinearLayout.LayoutParams textParams =
+            new LinearLayout.LayoutParams(0, -2, 1);
+        textParams.leftMargin = extensionDp(16);
+        row.addView(extensionProgressText, textParams);
+
+        extensionProgress = new AlertDialog.Builder(this)
+            .setTitle(extensionProgressTitle)
+            .setView(row)
+            .setCancelable(false)
+            .create();
+        extensionProgress.setCanceledOnTouchOutside(false);
+        extensionProgress.show();
+    }
+
+    private void pauseExtensionProgress() {
+        if (extensionProgress != null) {
+            extensionProgress.dismiss();
+            extensionProgress = null;
+        }
+        extensionProgressText = null;
+    }
+
+    private void closeExtensionProgress() {
+        pauseExtensionProgress();
+        extensionProgressTitle = null;
+    }
+
+    private void finishExtensionInstall(
+        boolean success, String message, Runnable retry
+    ) {
+        installing = false;
+        closeExtensionProgress();
+        if (!extensionUiAvailable()) return;
+
+        AlertDialog.Builder result = new AlertDialog.Builder(this)
+            .setTitle(success ? "Installation complete" : "Installation incomplete")
+            .setMessage(message);
+
+        if (success || retry == null) {
+            result.setPositiveButton("OK", null);
+        } else {
+            result.setPositiveButton("Retry", (d, w) -> retry.run());
+            result.setNegativeButton("Close", null);
+        }
+
+        result.show();
+    }
+
+    private void retryBlocker(String id) {
+        if (ADGUARD_ID.equals(id)) {
+            selectBlocker(ADGUARD_ID, ADGUARD_URL);
+        } else {
+            selectBlocker(UBLOCK_ID, UBLOCK_URL);
+        }
     }
 
     private void installBlocker() {
@@ -353,106 +471,109 @@ session.open(runtime);
     }
 
     private void selectBlocker(String id, String url) {
-
-        if (installing) return;
+        if (installing) {
+            toast("Please wait for the current installation");
+            return;
+        }
 
         installing = true;
+        String name = extensionName(id);
+        Runnable retry = () -> selectBlocker(id, url);
+        beginExtensionProgress("Installing " + name,
+            "Checking installed extensions...");
 
         extensions.list().<Void>then(list -> {
-
             for (WebExtension extension : list) {
-
                 if (id.equals(extension.id)) {
+                    updateExtensionProgress("Enabling " + name + "...");
                     activateBlocker(extension);
                     return null;
                 }
             }
 
-            toast("Downloading extension...");
+            updateExtensionProgress("Downloading " + name
+                + "...\nPlease keep QIFY Play open.");
 
             extensions.install(url).<Void>then(extension -> {
-
+                updateExtensionProgress("Configuring " + name + "...");
                 activateBlocker(extension);
                 return null;
-
             }, error -> {
-
-                installing = false;
-                toast("Installation failed: " + error.getMessage());
+                finishExtensionInstall(false,
+                    name + " installation failed or was cancelled.\n"
+                        + error.getMessage(), retry);
                 return null;
             });
-
             return null;
-
         }, error -> {
-            installing = false;
-            toast("Could not check extensions");
+            finishExtensionInstall(false,
+                "Could not check installed extensions.\n"
+                    + error.getMessage(), retry);
             return null;
         });
     }
 
     private void activateBlocker(WebExtension selected) {
+        Runnable retry = () -> retryBlocker(selected.id);
+        updateExtensionProgress("Checking other ad blockers...");
 
         extensions.list().<Void>then(list -> {
-
             for (WebExtension extension : list) {
-
                 if (!selected.id.equals(extension.id)
                     && (UBLOCK_ID.equals(extension.id)
                     || ADGUARD_ID.equals(extension.id))) {
 
+                    updateExtensionProgress("Switching ad blockers...");
                     extensions.disable(
                         extension,
                         WebExtensionController.EnableSource.USER
                     ).<Void>then(disabled -> {
-
                         enableBlocker(selected);
                         return null;
-
                     }, error -> {
-
-                        installing = false;
-                        toast("Could not switch blockers");
+                        finishExtensionInstall(false,
+                            "Could not switch ad blockers.\n"
+                                + error.getMessage(), retry);
                         return null;
                     });
-
                     return null;
                 }
             }
 
             enableBlocker(selected);
             return null;
-
         }, error -> {
-
-            installing = false;
-            toast("Could not check installed blockers");
+            finishExtensionInstall(false,
+                "Could not check installed blockers.\n"
+                    + error.getMessage(), retry);
             return null;
         });
     }
 
     private void enableBlocker(WebExtension extension) {
+        String name = extensionName(extension.id);
+        Runnable retry = () -> retryBlocker(extension.id);
+        updateExtensionProgress("Enabling " + name + "...");
 
         extensions.enable(
             extension,
             WebExtensionController.EnableSource.USER
         ).<Void>then(enabled -> {
+            if (enabled == null || !enabled.metaData.enabled) {
+                finishExtensionInstall(false,
+                    name + " is not enabled. Please retry.", retry);
+                return null;
+            }
 
-            installing = false;
-
-            toast(
-                ADGUARD_ID.equals(extension.id)
-                    ? "AdGuard enabled"
-                    : "uBlock Origin enabled"
-            );
-
-            session.reload();
+            finishExtensionInstall(true, name + " is now enabled.", null);
+            if (extensionUiAvailable() && session != null && session.isOpen()) {
+                session.reload();
+            }
             return null;
-
         }, error -> {
-
-            installing = false;
-            toast("Could not enable extension");
+            finishExtensionInstall(false,
+                "Could not enable " + name + ".\n"
+                    + error.getMessage(), retry);
             return null;
         });
     }
@@ -528,6 +649,14 @@ session.open(runtime);
 
     @Override
     public void onBackPressed() {
+        if (setupPending) {
+            if (installing) {
+                toast("Please wait while setup finishes");
+            } else {
+                super.onBackPressed();
+            }
+            return;
+        }
         if (fullscreen) {
             session.exitFullScreen();
         } else if (canGoBack) {
@@ -539,6 +668,7 @@ session.open(runtime);
 
     @Override
     protected void onDestroy() {
+        closeExtensionProgress();
         stopBackgroundPlayback();
         stopBackgroundPlayback();
         if (geckoView != null) {
@@ -600,200 +730,303 @@ session.open(runtime);
 
 
     private void installBackgroundFix() {
-
-        if (installing) return;
+        if (installing) {
+            toast("Please wait for the current installation");
+            return;
+        }
 
         installing = true;
+        beginExtensionProgress("Enabling background playback",
+            "Checking installed extensions...");
 
         extensions.list().<Void>then(list -> {
-
             for (WebExtension extension : list) {
-
                 if (BACKGROUND_FIX_ID.equals(extension.id)) {
                     enableBackgroundFix(extension);
                     return null;
                 }
             }
 
-            toast("Downloading Background Play Fix...");
+            updateExtensionProgress("Downloading Background Play Fix..."
+                + "\nPlease keep QIFY Play open.");
 
-            extensions.install(BACKGROUND_FIX_URL)
-                .<Void>then(extension -> {
-
-                    enableBackgroundFix(extension);
-                    return null;
-
-                }, error -> {
-
-                    installing = false;
-                    toast("Installation failed: " + error.getMessage());
-                    return null;
-                });
+            extensions.install(BACKGROUND_FIX_URL).<Void>then(extension -> {
+                enableBackgroundFix(extension);
+                return null;
+            }, error -> {
+                finishExtensionInstall(false,
+                    "Background Play Fix installation failed or was cancelled.\n"
+                        + error.getMessage(), this::installBackgroundFix);
+                return null;
+            });
 
             return null;
-
         }, error -> {
-
-            installing = false;
-            toast("Could not check extensions");
+            finishExtensionInstall(false,
+                "Could not check installed extensions.\n"
+                    + error.getMessage(), this::installBackgroundFix);
             return null;
         });
     }
 
     private void enableBackgroundFix(WebExtension extension) {
+        updateExtensionProgress("Enabling background playback...");
 
         extensions.enable(
             extension,
             WebExtensionController.EnableSource.USER
         ).<Void>then(enabled -> {
+            if (enabled == null || !enabled.metaData.enabled) {
+                finishExtensionInstall(false,
+                    "Background Play Fix is not enabled. Please retry.",
+                    this::installBackgroundFix);
+                return null;
+            }
 
-            installing = false;
             getSharedPreferences("qify_setup", MODE_PRIVATE)
-    .edit()
-    .putBoolean("background_enabled", true)
-    .apply();
+                .edit().putBoolean("background_enabled", true).apply();
 
-session.getSettings().setSuspendMediaWhenInactive(false);
+            if (extensionUiAvailable() && session != null && session.isOpen()) {
+                session.getSettings().setSuspendMediaWhenInactive(false);
+                session.reload();
+            }
 
-toast("Background Play Fix enabled");
-            session.reload();
-
+            finishExtensionInstall(true,
+                "Background Play Fix is now enabled. You can try playback "
+                    + "with the screen off or from the Home screen.", null);
             return null;
-
         }, error -> {
-
-            installing = false;
-            toast("Could not enable Background Play Fix");
+            finishExtensionInstall(false,
+                "Could not enable Background Play Fix.\n"
+                    + error.getMessage(), this::installBackgroundFix);
             return null;
         });
     }
 
-    private void showFirstRunSetup() {
-
-        if (firstSetupShown) return;
-        firstSetupShown = true;
-
-        android.content.SharedPreferences setup =
-            getSharedPreferences("qify_setup", MODE_PRIVATE);
-
-        if (setup.getBoolean("setup_complete_v24", false)) {
-            return;
-        }
-
-        new AlertDialog.Builder(this)
-            .setTitle("Background playback")
-            .setMessage(
-                "Would you like audio to continue playing "
-                + "when your screen is off or you return "
-                + "to the Home screen?"
-            )
-            .setPositiveButton("Yes", (dialog, which) ->
-                showAdBlockSetup(true)
-            )
-            .setNegativeButton("No", (dialog, which) ->
-                showAdBlockSetup(false)
-            )
-            .setCancelable(false)
-            .show();
+    private TextView setupText(String text, int size, int color) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        return view;
     }
 
-    private void showAdBlockSetup(boolean background) {
+    private void setupGap(LinearLayout parent, int size) {
+        View gap = new View(this);
+        parent.addView(gap, new LinearLayout.LayoutParams(-1, extensionDp(size)));
+    }
 
-        new AlertDialog.Builder(this)
-            .setTitle("Block advertisements")
-            .setMessage(
-                "Would you like to install AdGuard "
-                + "to block advertisements on YouTube?"
-            )
-            .setPositiveButton("Yes", (dialog, which) ->
-                finishFirstRunSetup(background, true)
-            )
-            .setNegativeButton("No", (dialog, which) ->
-                finishFirstRunSetup(background, false)
-            )
-            .setCancelable(false)
-            .show();
+    private RadioGroup setupChoice(
+        LinearLayout parent, String question, String description
+    ) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(extensionDp(16), extensionDp(16),
+            extensionDp(16), extensionDp(12));
+        android.graphics.drawable.GradientDrawable bg =
+            new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.parseColor("#212A35"));
+        bg.setCornerRadius(extensionDp(14));
+        card.setBackground(bg);
+
+        TextView title = setupText(question, 18, Color.WHITE);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        card.addView(title);
+        setupGap(card, 6);
+        card.addView(setupText(description, 14, Color.parseColor("#BAC6D3")));
+
+        RadioGroup choices = new RadioGroup(this);
+        choices.setOrientation(RadioGroup.HORIZONTAL);
+        for (String label : new String[]{"Yes", "No"}) {
+            RadioButton option = new RadioButton(this);
+            option.setId(View.generateViewId());
+            option.setText(label);
+            option.setTag("Yes".equals(label));
+            option.setTextColor(Color.WHITE);
+            option.setTextSize(16);
+            option.setButtonTintList(new android.content.res.ColorStateList(
+                new int[][] {
+                    new int[] { android.R.attr.state_checked },
+                    new int[] {}
+                },
+                new int[] {
+                    Color.parseColor("#21CDA1"),
+                    Color.parseColor("#99ABBD")
+                }
+            ));
+            choices.addView(option, new RadioGroup.LayoutParams(0, -2, 1f));
+        }
+
+        // Do not preselect either option: the user makes both choices.
+        card.addView(choices);
+        parent.addView(card, new LinearLayout.LayoutParams(-1, -2));
+        return choices;
+    }
+
+    private boolean setupSaysYes(RadioGroup choices) {
+        View selected = choices.findViewById(choices.getCheckedRadioButtonId());
+        return selected != null && Boolean.TRUE.equals(selected.getTag());
+    }
+
+    private void showFirstRunSetup() {
+        if (!setupPending || setupView != null || !extensionUiAvailable()) return;
+
+        setupView = new ScrollView(this);
+        setupView.setFillViewport(true);
+        setupView.setBackgroundColor(Color.parseColor("#131820"));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        panel.setPadding(extensionDp(24), extensionDp(36),
+            extensionDp(24), extensionDp(24));
+
+        int logoId = getResources().getIdentifier(
+            "qify_play_logo", "drawable", getPackageName());
+        if (logoId != 0) {
+            ImageView logo = new ImageView(this);
+            logo.setImageResource(logoId);
+            logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            logo.setContentDescription("QIFY Play");
+            panel.addView(logo, new LinearLayout.LayoutParams(
+                extensionDp(76), extensionDp(76)));
+            setupGap(panel, 16);
+        }
+
+        TextView title = setupText("Welcome to QIFY Play", 26, Color.WHITE);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setGravity(Gravity.CENTER);
+        panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
+
+        setupGap(panel, 8);
+        TextView subtitle = setupText(
+            "Choose how you want to use QIFY Play before opening YouTube.",
+            15, Color.parseColor("#BAC6D3"));
+        subtitle.setGravity(Gravity.CENTER);
+        panel.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
+
+        setupGap(panel, 28);
+        RadioGroup background = setupChoice(panel,
+            "Play YouTube in the background?",
+            "Allow audio playback while your screen is off or you use another app.");
+
+        setupGap(panel, 12);
+        RadioGroup ads = setupChoice(panel,
+            "Block advertisements?",
+            "Install AdGuard to help block advertisements while browsing.");
+
+        setupGap(panel, 24);
+        setupContinue = new Button(this);
+        setupContinue.setAllCaps(false);
+        setupContinue.setText("Continue");
+        setupContinue.setTextSize(17);
+        setupContinue.setEnabled(false);
+        setupContinue.setBackgroundTintList(new android.content.res.ColorStateList(
+            new int[][] {
+                new int[] { -android.R.attr.state_enabled },
+                new int[] {}
+            },
+            new int[] {
+                Color.parseColor("#46515E"),
+                Color.parseColor("#0BA889")
+            }
+        ));
+        setupContinue.setTextColor(Color.WHITE);
+        panel.addView(setupContinue, new LinearLayout.LayoutParams(-1, -2));
+
+        RadioGroup.OnCheckedChangeListener listener = (group, checkedId) ->
+            setupContinue.setEnabled(!installing
+                && background.getCheckedRadioButtonId() != -1
+                && ads.getCheckedRadioButtonId() != -1);
+        background.setOnCheckedChangeListener(listener);
+        ads.setOnCheckedChangeListener(listener);
+
+        setupContinue.setOnClickListener(view -> {
+            if (background.getCheckedRadioButtonId() == -1
+                || ads.getCheckedRadioButtonId() == -1) return;
+            finishFirstRunSetup(setupSaysYes(background), setupSaysYes(ads));
+        });
+
+        setupView.addView(panel, new ScrollView.LayoutParams(-1, -2));
+        appRoot.addView(setupView, new FrameLayout.LayoutParams(-1, -1));
     }
 
     private void finishFirstRunSetup(
-        boolean background,
-        boolean blockAds
+        boolean background, boolean blockAds
     ) {
-
-        android.content.SharedPreferences prefs =
-            getSharedPreferences("qify_setup", MODE_PRIVATE);
-
-        prefs.edit()
-            .putBoolean("background_enabled", background)
-            .putBoolean("ad_blocking_enabled", blockAds)
-            .apply();
-
-        session.getSettings()
-            .setSuspendMediaWhenInactive(!background);
+        if (!setupPending || installing || !extensionUiAvailable()) return;
 
         installing = true;
+        if (setupContinue != null) setupContinue.setEnabled(false);
 
-        new android.os.Handler(
-            android.os.Looper.getMainLooper()
-        ).postDelayed(() -> {
+        beginExtensionProgress("Setting up QIFY Play",
+            "Preparing your selected features...");
+
+        // Start after the progress dialog is on screen.
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            if (!extensionUiAvailable()) {
+                installing = false;
+                closeExtensionProgress();
+                return;
+            }
 
             applySetupExtension(
-                UBLOCK_ID,
-                UBLOCK_URL,
-                false,
+                UBLOCK_ID, UBLOCK_URL, false,
                 ublockOk -> applySetupExtension(
-                    ADGUARD_ID,
-                    ADGUARD_URL,
-                    blockAds,
+                    ADGUARD_ID, ADGUARD_URL, blockAds,
                     adguardOk -> applySetupExtension(
-                        BACKGROUND_FIX_ID,
-                        BACKGROUND_FIX_URL,
-                        background,
+                        BACKGROUND_FIX_ID, BACKGROUND_FIX_URL, background,
                         backgroundOk -> {
-
                             installing = false;
+                            closeExtensionProgress();
+                            if (!extensionUiAvailable()) return;
 
-                            boolean success =
-                                ublockOk
-                                && adguardOk
-                                && backgroundOk;
+                            boolean success = ublockOk && adguardOk && backgroundOk;
+                            if (!success) {
+                                if (setupContinue != null) setupContinue.setEnabled(true);
 
-                            prefs.edit()
-                                .putBoolean(
-                                    "setup_complete_v24",
-                                    success
-                                )
+                                new AlertDialog.Builder(this)
+                                    .setTitle("Setup incomplete")
+                                    .setMessage("AdGuard: "
+                                        + (adguardOk
+                                            ? (blockAds ? "Enabled" : "Disabled")
+                                            : "Failed")
+                                        + "\nOther ad blockers: "
+                                        + (ublockOk ? "Disabled" : "Could not disable")
+                                        + "\nBackground playback: "
+                                        + (backgroundOk
+                                            ? (background ? "Extension enabled" : "Disabled")
+                                            : "Failed")
+                                        + "\n\nRetry or change your choices before opening YouTube.")
+                                    .setPositiveButton("Retry", (d, w) ->
+                                        finishFirstRunSetup(background, blockAds))
+                                    .setNegativeButton("Change choices", null)
+                                    .show();
+                                return;
+                            }
+
+                            getSharedPreferences("qify_setup", MODE_PRIVATE)
+                                .edit()
+                                .putBoolean("background_enabled", background)
+                                .putBoolean("ad_blocking_enabled", blockAds)
+                                .putBoolean("setup_complete_v24", true)
                                 .apply();
 
-                            session.reload();
-
-                            new AlertDialog.Builder(this)
-                                .setTitle(
-                                    success
-                                    ? "Setup complete"
-                                    : "Setup incomplete"
-                                )
-                                .setMessage(
-                                    "AdGuard: "
-                                    + (adguardOk
-                                        ? (blockAds ? "Enabled" : "Disabled")
-                                        : "Failed")
-                                    + "\nBackground playback: "
-                                    + (backgroundOk
-                                        ? (background ? "Extension enabled" : "Disabled")
-                                        : "Failed")
-                                    + (success
-                                        ? ""
-                                        : "\n\nSetup will retry on the next app launch.")
-                                )
-                                .setPositiveButton("OK", null)
-                                .show();
+                            session.getSettings().setSuspendMediaWhenInactive(!background);
+                            setupPending = false;
+                            if (setupView != null) {
+                                appRoot.removeView(setupView);
+                                setupView = null;
+                            }
+                            browserLayout.setVisibility(View.VISIBLE);
+                            setupContinue = null;
+                            toast("Setup complete");
+                            if (session != null && session.isOpen()) session.loadUri(HOME);
                         }
                     )
                 )
             );
-
-        }, 350);
+        });
     }
 
     private void applySetupExtension(
@@ -802,18 +1035,26 @@ toast("Background Play Fix enabled");
         boolean enabled,
         java.util.function.Consumer<Boolean> finished
     ) {
+        String name = extensionName(id);
 
-        String name = ADGUARD_ID.equals(id)
-            ? "AdGuard"
-            : BACKGROUND_FIX_ID.equals(id)
-                ? "Background Play Fix"
-                : "uBlock Origin";
+        if (!extensionUiAvailable()) {
+            finished.accept(false);
+            return;
+        }
+
+        updateExtensionProgress("Checking " + name + "...");
 
         extensions.list().<Void>then(list -> {
+            if (!extensionUiAvailable()) {
+                finished.accept(false);
+                return null;
+            }
 
             for (WebExtension extension : list) {
-
                 if (id.equals(extension.id)) {
+                    updateExtensionProgress(
+                        (enabled ? "Enabling " : "Disabling ") + name + "..."
+                    );
 
                     GeckoResult<WebExtension> operation =
                         enabled
@@ -827,21 +1068,15 @@ toast("Background Play Fix enabled");
                         );
 
                     operation.<Void>then(result -> {
-
-                        boolean correct =
-                            result != null
+                        boolean correct = result != null
                             && result.metaData.enabled == enabled;
-
                         finished.accept(correct);
                         return null;
-
                     }, error -> {
-
                         toast(name + ": " + error.getMessage());
                         finished.accept(false);
                         return null;
                     });
-
                     return null;
                 }
             }
@@ -851,52 +1086,34 @@ toast("Background Play Fix enabled");
                 return null;
             }
 
-            toast("Downloading " + name + "...");
+            updateExtensionProgress("Downloading " + name
+                + "...\nPlease keep QIFY Play open.");
 
             extensions.install(url).<Void>then(extension -> {
-
-                toast("Downloaded " + name);
-
+                updateExtensionProgress("Enabling " + name + "...");
                 extensions.enable(
                     extension,
                     WebExtensionController.EnableSource.USER
                 ).<Void>then(result -> {
-
-                    boolean active =
-                        result != null
+                    boolean active = result != null
                         && result.metaData.enabled;
-
-                    if (active) {
-                        toast(name + " enabled");
-                    }
-
                     finished.accept(active);
                     return null;
-
                 }, error -> {
-
                     toast(name + ": " + error.getMessage());
                     finished.accept(false);
                     return null;
                 });
-
                 return null;
-
             }, error -> {
-
-                toast(name + " installation failed: "
+                toast(name + " installation failed or was cancelled: "
                     + error.getMessage());
-
                 finished.accept(false);
                 return null;
             });
-
             return null;
-
         }, error -> {
-
             toast("Extension check failed: " + error.getMessage());
-
             finished.accept(false);
             return null;
         });
@@ -908,7 +1125,6 @@ toast("Background Play Fix enabled");
             "Ad blocker",
             "Background playback",
             "Check for updates",
-            "Update repository",
             "Clear browsing data",
             "About QIFY Play"
         };
@@ -932,14 +1148,10 @@ toast("Background Play Fix enabled");
                         break;
 
                     case 3:
-                        GitHubUpdateChecker.configure(this);
-                        break;
-
-                    case 4:
                         clearPlayBrowsingData();
                         break;
 
-                    case 5:
+                    case 4:
                         showPlayAbout();
                         break;
                 }
