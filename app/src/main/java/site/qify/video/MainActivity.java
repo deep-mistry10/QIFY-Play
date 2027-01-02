@@ -55,11 +55,33 @@ public final class MainActivity extends Activity {
     private ScrollView setupView;
     private Button setupContinue;
     private boolean activityVisible = true;
+    // QIFY_BACKGROUND_AUTOPLAY_251
     private boolean backgroundPlaying = false;
+    private boolean backgroundTransition = false;
+    private boolean backgroundStoppedByUser = false;
+    private static final long TRACK_GAP_MS = 25000L;
+    private final android.os.Handler playbackHandler =
+        new android.os.Handler(android.os.Looper.getMainLooper());
+    private android.os.PowerManager.WakeLock trackGapWakeLock;
+
+    private final Runnable endTrackGap = () -> {
+        if (backgroundTransition) {
+            android.util.Log.d("QIFYPlayback", "Track gap expired");
+            stopBackgroundPlayback();
+        }
+    };
+
+    private final Runnable keepBackgroundActive = () -> {
+        if (!activityVisible && (backgroundPlaying || backgroundTransition)
+            && backgroundPlaybackEnabled() && session != null && session.isOpen()) {
+            session.setActive(true);
+        }
+    };
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
+        PlaybackService.attachActivity(this);
 
         setupPending = !getSharedPreferences("qify_setup", MODE_PRIVATE)
             .getBoolean("setup_complete_v24", false);
@@ -225,118 +247,28 @@ setRequestedOrientation(
         });
 
         session.setMediaSessionDelegate(
-    new org.mozilla.geckoview.MediaSession.Delegate() {
+            new org.mozilla.geckoview.MediaSession.Delegate() {
+                @Override
+                public void onPlay(GeckoSession s, org.mozilla.geckoview.MediaSession media) {
+                    handleMediaPlay(media);
+                }
 
-        @Override
-        public void onPlay(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            if (!getSharedPreferences("qify_setup", MODE_PRIVATE)
-        .getBoolean("background_enabled", false)) {
-    return;
-}
+                @Override
+                public void onPause(GeckoSession s, org.mozilla.geckoview.MediaSession media) {
+                    handleTrackGap(media);
+                }
 
-backgroundPlaying = true;
+                @Override
+                public void onStop(GeckoSession s, org.mozilla.geckoview.MediaSession media) {
+                    handleTrackGap(media);
+                }
 
-            PlaybackService.currentMedia = media;
-
-            try {
-                startForegroundService(
-                    new android.content.Intent(
-                        MainActivity.this,
-                        PlaybackService.class
-                    )
-                );
-            } catch (RuntimeException e) {
-                android.util.Log.w(
-                    "QIFY", "Playback service unavailable", e
-                );
+                @Override
+                public void onDeactivated(GeckoSession s, org.mozilla.geckoview.MediaSession media) {
+                    handleTrackGap(media);
+                }
             }
-        }
-
-        @Override
-        public void onPause(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            stopBackgroundPlayback();
-        }
-
-        @Override
-        public void onStop(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            stopBackgroundPlayback();
-        }
-
-        @Override
-        public void onDeactivated(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            stopBackgroundPlayback();
-        }
-    }
-);
-
-session.setMediaSessionDelegate(
-    new org.mozilla.geckoview.MediaSession.Delegate() {
-
-        @Override
-        public void onPlay(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            if (!getSharedPreferences("qify_setup", MODE_PRIVATE)
-        .getBoolean("background_enabled", false)) {
-    return;
-}
-
-backgroundPlaying = true;
-
-            PlaybackService.currentMedia = media;
-
-            try {
-                startForegroundService(
-                    new android.content.Intent(
-                        MainActivity.this,
-                        PlaybackService.class
-                    )
-                );
-            } catch (RuntimeException e) {
-                android.util.Log.w(
-                    "QIFY", "Playback service unavailable", e
-                );
-            }
-        }
-
-        @Override
-        public void onPause(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            stopBackgroundPlayback();
-        }
-
-        @Override
-        public void onStop(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            stopBackgroundPlayback();
-        }
-
-        @Override
-        public void onDeactivated(
-            GeckoSession s,
-            org.mozilla.geckoview.MediaSession media
-        ) {
-            stopBackgroundPlayback();
-        }
-    }
-);
+        );
 
         session.open(runtime);
         geckoView.setSession(session);
@@ -670,7 +602,8 @@ backgroundPlaying = true;
     protected void onDestroy() {
         closeExtensionProgress();
         stopBackgroundPlayback();
-        stopBackgroundPlayback();
+        PlaybackService.detachActivity(this);
+        playbackHandler.removeCallbacks(keepBackgroundActive);
         if (geckoView != null) {
             geckoView.releaseSession();
         }
@@ -682,15 +615,121 @@ backgroundPlaying = true;
         super.onDestroy();
     }
 
+    private boolean backgroundPlaybackEnabled() {
+        return getSharedPreferences("qify_setup", MODE_PRIVATE)
+            .getBoolean("background_enabled", false);
+    }
+
+    private void releaseTrackGapLock() {
+        if (trackGapWakeLock != null && trackGapWakeLock.isHeld()) {
+            try { trackGapWakeLock.release(); }
+            catch (RuntimeException e) {
+                android.util.Log.w("QIFYPlayback", "Wake lock release", e);
+            }
+        }
+    }
+
+    private void keepCpuDuringTrackGap() {
+        try {
+            if (trackGapWakeLock == null) {
+                android.os.PowerManager power =
+                    (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                if (power == null) return;
+                trackGapWakeLock = power.newWakeLock(
+                    android.os.PowerManager.PARTIAL_WAKE_LOCK, "QIFYPlay:TrackGap");
+                trackGapWakeLock.setReferenceCounted(false);
+            }
+            // Bounded CPU wake lock; does not turn the screen on.
+            if (!trackGapWakeLock.isHeld()) trackGapWakeLock.acquire(TRACK_GAP_MS + 5000L);
+        } catch (RuntimeException e) {
+            android.util.Log.w("QIFYPlayback", "Could not acquire track gap wake lock", e);
+        }
+    }
+
+    private void cancelTrackGap() {
+        playbackHandler.removeCallbacks(endTrackGap);
+        backgroundTransition = false;
+        releaseTrackGapLock();
+    }
+
+    private void handleMediaPlay(org.mozilla.geckoview.MediaSession media) {
+        if (isFinishing() || isDestroyed() || !backgroundPlaybackEnabled()) return;
+        if (!activityVisible && backgroundStoppedByUser) {
+            // A notification Stop should not be undone by automatic playback.
+            if (media != null && media.isActive()) media.pause();
+            return;
+        }
+
+        if (activityVisible) backgroundStoppedByUser = false;
+        cancelTrackGap();
+        backgroundPlaying = true;
+        android.util.Log.d("QIFYPlayback", "Playback started or resumed");
+        PlaybackService.currentMedia = media;
+
+        if (!activityVisible && session != null && session.isOpen()) {
+            session.setActive(true);
+        }
+
+        // Reuse the existing foreground service across tracks.
+        if (!PlaybackService.markPlaying()) {
+            try {
+                startForegroundService(new android.content.Intent(this, PlaybackService.class));
+            } catch (RuntimeException e) {
+                android.util.Log.w("QIFYPlayback", "Playback service unavailable", e);
+            }
+        }
+    }
+
+    private void handleTrackGap(org.mozilla.geckoview.MediaSession media) {
+        if (isFinishing() || isDestroyed()) return;
+        if (!backgroundPlaybackEnabled()) {
+            stopBackgroundPlayback();
+            return;
+        }
+
+        // Ignore old callbacks after a different media session has started.
+        if (PlaybackService.currentMedia == null ||
+            PlaybackService.currentMedia != media) return;
+
+        if (backgroundStoppedByUser || (!backgroundPlaying && !backgroundTransition)) return;
+
+        // Multiple pause/stop/deactivated callbacks must not extend the same gap.
+        if (backgroundTransition) return;
+
+        backgroundPlaying = false;
+        backgroundTransition = true;
+        android.util.Log.d("QIFYPlayback", "Waiting up to 25 seconds for next track");
+
+        if (!activityVisible && session != null && session.isOpen()) {
+            session.setActive(true);
+        }
+
+        // Keep the current foreground service and session alive during the gap.
+        keepCpuDuringTrackGap();
+        playbackHandler.postDelayed(endTrackGap, TRACK_GAP_MS);
+        PlaybackService.markTransition();
+    }
+
+    // Called by PlaybackService for an explicit notification/lock-screen Stop.
+    void onPlaybackStoppedByUser() {
+        backgroundStoppedByUser = true;
+        backgroundPlaying = false;
+        cancelTrackGap();
+        playbackHandler.removeCallbacks(keepBackgroundActive);
+        if (!activityVisible && session != null && session.isOpen()) {
+            session.setActive(false);
+        }
+    }
+
     private void stopBackgroundPlayback() {
         backgroundPlaying = false;
-        PlaybackService.currentMedia = null;
+        cancelTrackGap();
+        playbackHandler.removeCallbacks(keepBackgroundActive);
+        PlaybackService.clearMedia();
 
-        stopService(new android.content.Intent(
-            this, PlaybackService.class
-        ));
+        stopService(new android.content.Intent(this, PlaybackService.class));
 
-        if (!activityVisible && session != null) {
+        if (!activityVisible && session != null && session.isOpen()) {
             session.setActive(false);
         }
     }
@@ -699,6 +738,8 @@ backgroundPlaying = true;
     protected void onStart() {
         super.onStart();
         activityVisible = true;
+        backgroundStoppedByUser = false;
+        playbackHandler.removeCallbacks(keepBackgroundActive);
     }
 
     @Override
@@ -706,23 +747,10 @@ backgroundPlaying = true;
         super.onStop();
         activityVisible = false;
 
-        if (backgroundPlaying && session != null) {
-
-            session.setActive(true);
-
-            new android.os.Handler(
-                android.os.Looper.getMainLooper()
-            ).postDelayed(() -> {
-
-                if (!activityVisible
-                    && backgroundPlaying
-                    && session != null
-                    && session.isOpen()) {
-
-                    session.setActive(true);
-                }
-
-            }, 200);
+        if (backgroundPlaybackEnabled() && (backgroundPlaying || backgroundTransition)) {
+            keepBackgroundActive.run();
+            playbackHandler.removeCallbacks(keepBackgroundActive);
+            playbackHandler.postDelayed(keepBackgroundActive, 200L);
         }
     }
 
